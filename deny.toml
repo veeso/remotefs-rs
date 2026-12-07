@@ -11,21 +11,13 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "all"
 ignore = [
-  # russh vulnerability (ssh, fuse) and smb -> sspi -> picky -> rsa: Marvin
-  # timing side channel. No patched rsa release exists. Revisit on every
-  # smb/sspi/russh bump.
-  { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; transitive through sspi/picky and russh" },
   # smb -> sspi -> picky -> crypto-bigint: RUSTSEC-2026-0387 (timing
   # variability in constant-time big-integer operations). `smb` 0.11 pins `sspi`
   # to `=0.18.7`, and `sspi` pins `crypto-bigint` to `=0.7.0-rc.8`, so
-  # `cargo update` cannot reach the patched 0.7.6 or later. Revisit on every
-  # `smb`/`sspi` bump; `smb` 0.12 may release the pin.
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.7.0-rc.8 pinned exactly by sspi 0.18.7 via smb 0.11; no patched version reachable" },
   # astral-tokio-tar: unmaintained (RUSTSEC-2026-0440), no safe upgrade. Dev
   # dependency only, pulled by testcontainers for the container tests.
   # Re-evaluate when testcontainers drops it or a maintained release ships.
   { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is dev-only via testcontainers; no safe upgrade" },
-  { id = "RUSTSEC-2026-0441", reason = "pin-utils is pulled in by the AWS SDK. Its upstream repository is archived with no replacement, so the fix belongs to the SDK." },
   { id = "RUSTSEC-2026-0543", reason = "remotefs-ssh and remotefs-kube no longer use chrono. It still arrives through russh-util, which russh pulls in for wasm32 builds, and no fixed release exists." },
 ]
 
