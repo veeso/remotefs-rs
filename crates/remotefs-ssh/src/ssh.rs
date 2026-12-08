@@ -273,7 +273,7 @@ impl SshOpts {
     ///
     /// The supported options, depending on the selected backend and platform, are:
     ///
-    /// - AddKeysToAgent
+    /// - AddKeysToAgent, except `ask`, which never adds the key
     /// - BindAddress
     /// - BindInterface
     /// - CASignatureAlgorithms
@@ -282,7 +282,7 @@ impl SshOpts {
     /// - Compression
     /// - ConnectionAttempts
     /// - ConnectTimeout
-    /// - ForwardAgent
+    /// - ForwardAgent, except a socket path, which disables forwarding
     /// - Host block
     /// - HostKeyAlgorithms
     /// - HostName
@@ -290,6 +290,8 @@ impl SshOpts {
     /// - IgnoreUnknown
     /// - KexAlgorithms
     /// - MACs
+    /// - Match block, matching the user set with [`SshOpts::username`]; blocks with the `exec`,
+    ///   `localnetwork`, `tagged`, `command`, `version` or `sessiontype` criteria never apply
     /// - Port
     /// - ProxyJump
     /// - PubkeyAcceptedAlgorithms

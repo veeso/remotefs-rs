@@ -2,9 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use remotefs::{RemoteError, RemoteErrorType, RemoteResult};
 use russh::client::{Handle, Handler};
+use russh::keys::agent::Constraint;
+use ssh2_config::AddKeysToAgent;
 
 use crate::SshOpts;
 use crate::ssh::config::Config;
@@ -23,7 +26,7 @@ struct KeyAuthenticationOptions<'a> {
     certificate_path: Option<&'a Path>,
     passphrase: Option<&'a str>,
     accepted_algorithms: &'a [String],
-    add_to_agent: bool,
+    add_to_agent: Option<&'a AddKeysToAgent>,
 }
 
 /// Local private-key signer for russh's hash-selecting certificate API.
@@ -75,7 +78,7 @@ where
     T: Handler,
 {
     let username = &ssh_config.username;
-    let pubkey_authentication = ssh_config.params.pubkey_authentication.unwrap_or(true);
+    let pubkey_authentication = ssh_config.pubkey_authentication();
 
     // Authentication order mirrors the libssh2/libssh backends: SSH agent first,
     // then key, then password.
@@ -108,7 +111,7 @@ where
         }) {
             methods.push(Authentication::RsaKey {
                 private_key: rsa_key.clone(),
-                certificate: ssh_config.params.certificate_file.clone(),
+                certificate: ssh_config.certificate_file(),
             });
         }
 
@@ -117,7 +120,7 @@ where
             for identity_file in identity_files {
                 methods.push(Authentication::RsaKey {
                     private_key: identity_file.clone(),
-                    certificate: ssh_config.params.certificate_file.clone(),
+                    certificate: ssh_config.certificate_file(),
                 });
             }
         }
@@ -145,7 +148,7 @@ where
                             .params
                             .pubkey_accepted_algorithms
                             .algorithms(),
-                        add_to_agent: ssh_config.params.add_keys_to_agent.unwrap_or(false),
+                        add_to_agent: ssh_config.params.add_keys_to_agent.as_ref(),
                     },
                 )
                 .await
@@ -375,14 +378,53 @@ where
     ))
 }
 
-async fn maybe_add_key_to_agent(private_key: &russh::keys::PrivateKey, add_to_agent: bool) {
-    if add_to_agent && let Err(err) = add_key_to_agent(private_key).await {
+/// Adds `private_key` to the SSH agent when `AddKeysToAgent` asks for it.
+async fn maybe_add_key_to_agent(
+    private_key: &russh::keys::PrivateKey,
+    add_to_agent: Option<&AddKeysToAgent>,
+) {
+    if let Some(constraints) = add_to_agent.and_then(agent_constraints)
+        && let Err(err) = add_key_to_agent(private_key, &constraints).await
+    {
         warn!("Could not add loaded key to SSH agent: {err}");
     }
 }
 
+/// Returns the agent constraints a key is added with, or `None` when it must not be added.
+///
+/// `ask` needs a confirmation prompt that the library cannot show, so the key is not added.
+fn agent_constraints(add_to_agent: &AddKeysToAgent) -> Option<Vec<Constraint>> {
+    match add_to_agent {
+        AddKeysToAgent::Yes { lifetime } => {
+            Some(lifetime_constraint(*lifetime).into_iter().collect())
+        }
+        AddKeysToAgent::Confirm { lifetime } => Some(
+            std::iter::once(Constraint::Confirm)
+                .chain(lifetime_constraint(*lifetime))
+                .collect(),
+        ),
+        AddKeysToAgent::Ask => {
+            warn!("AddKeysToAgent ask is not supported; the key is not added to the SSH agent");
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Returns the constraint that removes a key from the agent after `lifetime`.
+///
+/// A lifetime beyond `u32::MAX` seconds is capped to it, the most the agent protocol carries.
+fn lifetime_constraint(lifetime: Option<Duration>) -> Option<Constraint> {
+    lifetime.map(|lifetime| Constraint::KeyLifetime {
+        seconds: u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX),
+    })
+}
+
 #[cfg(unix)]
-async fn add_key_to_agent(private_key: &russh::keys::PrivateKey) -> RemoteResult<()> {
+async fn add_key_to_agent(
+    private_key: &russh::keys::PrivateKey,
+    constraints: &[Constraint],
+) -> RemoteResult<()> {
     use russh::keys::agent::client::AgentClient;
 
     let mut agent = AgentClient::connect_env().await.map_err(|err| {
@@ -391,16 +433,22 @@ async fn add_key_to_agent(private_key: &russh::keys::PrivateKey) -> RemoteResult
             format!("could not connect to SSH agent: {err}"),
         )
     })?;
-    agent.add_identity(private_key, &[]).await.map_err(|err| {
-        RemoteError::with_message(
-            RemoteErrorType::ProtocolError,
-            format!("could not add identity to SSH agent: {err}"),
-        )
-    })
+    agent
+        .add_identity(private_key, constraints)
+        .await
+        .map_err(|err| {
+            RemoteError::with_message(
+                RemoteErrorType::ProtocolError,
+                format!("could not add identity to SSH agent: {err}"),
+            )
+        })
 }
 
 #[cfg(not(unix))]
-async fn add_key_to_agent(_private_key: &russh::keys::PrivateKey) -> RemoteResult<()> {
+async fn add_key_to_agent(
+    _private_key: &russh::keys::PrivateKey,
+    _constraints: &[Constraint],
+) -> RemoteResult<()> {
     Err(RemoteError::with_message(
         RemoteErrorType::UnsupportedFeature,
         "adding identities to the SSH agent is not supported on this platform",
@@ -547,6 +595,43 @@ mod tests {
 
     use super::*;
     use crate::mock::ssh as ssh_mock;
+
+    #[test]
+    fn should_not_add_key_to_agent_for_no_or_ask() {
+        assert_eq!(agent_constraints(&AddKeysToAgent::No), None);
+        assert_eq!(agent_constraints(&AddKeysToAgent::Ask), None);
+    }
+
+    #[test]
+    fn should_add_key_to_agent_with_lifetime() {
+        assert_eq!(
+            agent_constraints(&AddKeysToAgent::Yes { lifetime: None }),
+            Some(vec![])
+        );
+        assert_eq!(
+            agent_constraints(&AddKeysToAgent::Yes {
+                lifetime: Some(Duration::from_secs(300)),
+            }),
+            Some(vec![Constraint::KeyLifetime { seconds: 300 }])
+        );
+    }
+
+    #[test]
+    fn should_add_key_to_agent_with_confirmation() {
+        assert_eq!(
+            agent_constraints(&AddKeysToAgent::Confirm { lifetime: None }),
+            Some(vec![Constraint::Confirm])
+        );
+        assert_eq!(
+            agent_constraints(&AddKeysToAgent::Confirm {
+                lifetime: Some(Duration::from_secs(u64::MAX)),
+            }),
+            Some(vec![
+                Constraint::Confirm,
+                Constraint::KeyLifetime { seconds: u32::MAX },
+            ])
+        );
+    }
 
     #[test]
     fn should_distinguish_plain_and_certificate_agent_algorithms() {

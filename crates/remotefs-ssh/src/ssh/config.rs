@@ -4,11 +4,14 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use remotefs::{RemoteError, RemoteErrorType, RemoteResult};
-use ssh2_config::{DefaultAlgorithms, HostParams, SshConfig};
+use ssh2_config::{
+    DefaultAlgorithms, ForwardAgent, HostParams, HostQuery, PubkeyAuthentication, SshConfig,
+    TcpKeepAlive,
+};
 
 use super::SshOpts;
 
@@ -28,6 +31,51 @@ pub struct Config {
 }
 
 impl Config {
+    /// Returns whether public key authentication is enabled.
+    ///
+    /// `PubkeyAuthentication` defaults to enabled; every value except `no` enables it.
+    pub fn pubkey_authentication(&self) -> bool {
+        !matches!(
+            self.params.pubkey_authentication,
+            Some(PubkeyAuthentication::No)
+        )
+    }
+
+    /// Returns whether TCP keepalive messages are enabled on the connection socket.
+    ///
+    /// `TCPKeepAlive` defaults to enabled; every value except `no` enables it.
+    pub fn tcp_keep_alive(&self) -> bool {
+        !matches!(self.params.tcp_keep_alive, Some(TcpKeepAlive::No))
+    }
+
+    /// Returns whether the local SSH agent at `SSH_AUTH_SOCK` is forwarded to the remote host.
+    ///
+    /// Forwarding an agent at a custom socket path is not supported, so `ForwardAgent` with a
+    /// socket path disables forwarding rather than exposing a different agent.
+    pub fn forward_agent(&self) -> bool {
+        match &self.params.forward_agent {
+            Some(ForwardAgent::Yes) => true,
+            Some(ForwardAgent::Socket(socket)) => {
+                warn!(
+                    "ForwardAgent with socket '{socket}' is not supported; agent forwarding is disabled"
+                );
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the certificate offered with each private key.
+    ///
+    /// Only the first `CertificateFile` is used.
+    pub fn certificate_file(&self) -> Option<PathBuf> {
+        self.params
+            .certificate_file
+            .as_deref()
+            .and_then(<[PathBuf]>::first)
+            .cloned()
+    }
+
     // -- private
 
     /// Create `Config` from `HostParams` and `SshOpts`
@@ -46,10 +94,11 @@ impl Config {
         }
     }
 
-    /// Parse config at `p` and get params for `host`.
+    /// Parse config at `p` and get params for `host`, connecting as `user`.
     ///
-    /// Parse rules and home directory are taken from `opts`.
-    fn parse(p: &Path, host: &str, opts: &SshOpts) -> RemoteResult<HostParams> {
+    /// `user` is checked by `Match user` blocks. Parse rules and home directory are taken from
+    /// `opts`.
+    fn parse(p: &Path, host: &str, user: Option<&str>, opts: &SshOpts) -> RemoteResult<HostParams> {
         trace!("Parsing configuration at {}", p.display());
         let mut reader = BufReader::new(File::open(p).map_err(|e| {
             RemoteError::with_message(
@@ -69,7 +118,13 @@ impl Config {
                     format!("Could not parse configuration file: {e}"),
                 )
             })
-            .map(|x| x.query(host))
+            .map(|config| {
+                let query = match user {
+                    Some(user) => HostQuery::new(host).user(user),
+                    None => HostQuery::new(host),
+                };
+                config.query_with(&query)
+            })
     }
 
     /// Given host params and ssh options, returns resolved remote host
@@ -138,7 +193,7 @@ impl Config {
             .map(|proxy_jump| {
                 let spec = ProxyJumpSpec::parse(proxy_jump)?;
                 let mut params = if let Some(config_file) = opts.config_file.as_deref() {
-                    Self::parse(config_file, &spec.host, opts)?
+                    Self::parse(config_file, &spec.host, spec.user.as_deref(), opts)?
                 } else {
                     HostParams::new(&DefaultAlgorithms::default())
                 };
@@ -244,7 +299,7 @@ impl TryFrom<&SshOpts> for Config {
 
     fn try_from(opts: &SshOpts) -> Result<Self, Self::Error> {
         if let Some(p) = opts.config_file.as_deref() {
-            let params = Self::parse(p, opts.host.as_str(), opts)?;
+            let params = Self::parse(p, opts.host.as_str(), opts.username.as_deref(), opts)?;
             Ok(Self::from_params(params, opts))
         } else {
             let params = HostParams::new(&DefaultAlgorithms::default());
@@ -256,7 +311,6 @@ impl TryFrom<&SshOpts> for Config {
 #[cfg(test)]
 mod test {
     use std::io::Write as _;
-    use std::path::PathBuf;
 
     use pretty_assertions::{assert_eq, assert_ne};
     use ssh2_config::ParseRule;
@@ -455,5 +509,109 @@ mod test {
         let config = Config::try_from(&opts).expect("failed to parse destination config");
 
         assert!(config.proxy_jump_configs(&opts).is_err());
+    }
+
+    /// Writes `contents` to a temporary SSH configuration file.
+    fn write_ssh_config(contents: &str) -> NamedTempFile {
+        let mut config_file = NamedTempFile::new().expect("failed to create SSH config");
+        write!(config_file, "{contents}").expect("failed to write SSH config");
+        config_file
+    }
+
+    #[test]
+    fn should_use_openssh_defaults_for_unset_options() {
+        let config = Config::try_from(&SshOpts::new("192.168.1.1")).unwrap();
+
+        assert!(config.pubkey_authentication());
+        assert!(config.tcp_keep_alive());
+        assert!(!config.forward_agent());
+        assert_eq!(config.certificate_file(), None);
+    }
+
+    #[test]
+    fn should_enable_options_set_to_any_value_but_no() {
+        let config_file = write_ssh_config(
+            "Host target\n    PubkeyAuthentication host-bound\n    TCPKeepAlive all\n    ForwardAgent yes\n",
+        );
+        let opts = SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+
+        let config = Config::try_from(&opts).expect("failed to parse SSH config");
+
+        assert!(config.pubkey_authentication());
+        assert!(config.tcp_keep_alive());
+        assert!(config.forward_agent());
+    }
+
+    #[test]
+    fn should_disable_options_set_to_no() {
+        let config_file = write_ssh_config(
+            "Host target\n    PubkeyAuthentication no\n    TCPKeepAlive no\n    ForwardAgent no\n",
+        );
+        let opts = SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+
+        let config = Config::try_from(&opts).expect("failed to parse SSH config");
+
+        assert!(!config.pubkey_authentication());
+        assert!(!config.tcp_keep_alive());
+        assert!(!config.forward_agent());
+    }
+
+    #[test]
+    fn should_not_forward_agent_at_custom_socket() {
+        let config_file = write_ssh_config("Host target\n    ForwardAgent /tmp/agent.sock\n");
+        let opts = SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+
+        let config = Config::try_from(&opts).expect("failed to parse SSH config");
+
+        assert!(!config.forward_agent());
+    }
+
+    #[test]
+    fn should_use_first_certificate_file() {
+        let config_file = write_ssh_config(
+            "Host target\n    CertificateFile /keys/first-cert.pub\n    CertificateFile /keys/second-cert.pub\n",
+        );
+        let opts = SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+
+        let config = Config::try_from(&opts).expect("failed to parse SSH config");
+
+        assert_eq!(
+            config.certificate_file(),
+            Some(PathBuf::from("/keys/first-cert.pub"))
+        );
+    }
+
+    #[test]
+    fn should_apply_match_user_block_for_configured_username() {
+        let config_file = write_ssh_config("Match user deploy\n    Port 2200\n");
+        let with_user = SshOpts::new("target")
+            .config_file(config_file.path(), ParseRule::STRICT)
+            .username("deploy");
+        let without_user =
+            SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+
+        let with_user = Config::try_from(&with_user).expect("failed to parse SSH config");
+        let without_user = Config::try_from(&without_user).expect("failed to parse SSH config");
+
+        assert_eq!(with_user.port, 2200);
+        assert_eq!(without_user.port, 22);
+    }
+
+    #[test]
+    fn should_apply_match_user_block_for_proxy_jump_user() {
+        let config_file = write_ssh_config(
+            "Host target\n    ProxyJump deploy@jump\nMatch user deploy\n    Port 2200\n",
+        );
+        let opts = SshOpts::new("target").config_file(config_file.path(), ParseRule::STRICT);
+        let config = Config::try_from(&opts).expect("failed to parse destination config");
+
+        let jumps = config
+            .proxy_jump_configs(&opts)
+            .expect("failed to parse jump config");
+
+        assert_eq!(config.port, 22);
+        assert_eq!(jumps.len(), 1);
+        assert_eq!(jumps[0].port, 2200);
+        assert_eq!(jumps[0].username, "deploy");
     }
 }

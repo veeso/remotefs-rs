@@ -9,17 +9,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ssh2_config::{RemoteForwardDestination, RemoteForwardListen};
+use ssh2_config::{ForwardDestination, ForwardListen};
 
 const CONNECTOR_THREADS: usize = 8;
 const CONNECTOR_QUEUE_CAPACITY: usize = 64;
 
-pub(super) fn tcp_remote_forward_endpoint(
-    listen: &RemoteForwardListen,
-) -> Option<(Option<&str>, u16)> {
+pub(super) fn tcp_remote_forward_endpoint(listen: &ForwardListen) -> Option<(Option<&str>, u16)> {
     match listen {
-        RemoteForwardListen::Port(port) => Some((Some("localhost"), *port)),
-        RemoteForwardListen::Host { host, port } => {
+        ForwardListen::Port(port) => Some((Some("localhost"), *port)),
+        ForwardListen::Host { host, port } => {
             let host = if host.is_empty() || host == "*" {
                 None
             } else {
@@ -27,7 +25,7 @@ pub(super) fn tcp_remote_forward_endpoint(
             };
             Some((host, *port))
         }
-        RemoteForwardListen::UnixSocket(_) => None,
+        ForwardListen::UnixSocket(_) => None,
     }
 }
 
@@ -47,12 +45,12 @@ enum LocalStream {
 
 impl LocalStream {
     fn connect(
-        destination: &RemoteForwardDestination,
+        destination: &ForwardDestination,
         timeout: Duration,
         cancellation: &ConnectionCancellation,
     ) -> std::io::Result<Self> {
         match destination {
-            RemoteForwardDestination::Host { host, port } => {
+            ForwardDestination::Host { host, port } => {
                 let addresses = (host.as_str(), *port)
                     .to_socket_addrs()?
                     .collect::<Vec<_>>();
@@ -107,7 +105,7 @@ impl LocalStream {
                     )
                 }))
             }
-            RemoteForwardDestination::UnixSocket(path) => {
+            ForwardDestination::UnixSocket(path) => {
                 if cancellation.is_cancelled() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
@@ -152,7 +150,7 @@ impl ConnectionCancellation {
 
 struct ConnectionJob {
     cancellation: ConnectionCancellation,
-    destination: RemoteForwardDestination,
+    destination: ForwardDestination,
     timeout: Duration,
     result: SyncSender<std::io::Result<LocalStream>>,
 }
@@ -189,7 +187,7 @@ fn connector() -> &'static SyncSender<ConnectionJob> {
 
 impl PendingConnection {
     fn spawn(
-        destination: RemoteForwardDestination,
+        destination: ForwardDestination,
         timeout: Duration,
         session_cancelled: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
@@ -329,7 +327,7 @@ where
 {
     pub(super) fn fixed(
         channel: C,
-        destination: &RemoteForwardDestination,
+        destination: &ForwardDestination,
         timeout: Duration,
         session_cancelled: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
@@ -666,7 +664,7 @@ impl SocksHandshake {
     }
 
     fn connect(&mut self, host: String, port: u16, version: u8) {
-        let destination = RemoteForwardDestination::Host { host, port };
+        let destination = ForwardDestination::Host { host, port };
         match PendingConnection::spawn(
             destination,
             self.connect_timeout,
@@ -822,10 +820,10 @@ impl Drop for ForwardWorker {
 mod tests {
     use std::time::Duration;
 
-    use ssh2_config::RemoteForwardListen;
+    use ssh2_config::ForwardListen;
 
     use super::{
-        ConnectionCancellation, LocalStream, PendingConnection, RemoteForwardDestination,
+        ConnectionCancellation, ForwardDestination, LocalStream, PendingConnection,
         parse_socks4_request, parse_socks5_request, tcp_remote_forward_endpoint,
     };
 
@@ -833,7 +831,7 @@ mod tests {
     fn should_cancel_pending_destination_without_configured_timeout() {
         let session_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connection = PendingConnection::spawn(
-            RemoteForwardDestination::Host {
+            ForwardDestination::Host {
                 host: "203.0.113.1".to_string(),
                 port: 9,
             },
@@ -863,7 +861,7 @@ mod tests {
             .local_addr()
             .expect("failed to inspect destination listener")
             .port();
-        let destination = RemoteForwardDestination::Host {
+        let destination = ForwardDestination::Host {
             host: "127.0.0.1".to_string(),
             port,
         };
@@ -884,12 +882,12 @@ mod tests {
     #[test]
     fn should_normalize_remote_forward_bind_addresses() {
         assert_eq!(
-            tcp_remote_forward_endpoint(&RemoteForwardListen::Port(8080)),
+            tcp_remote_forward_endpoint(&ForwardListen::Port(8080)),
             Some((Some("localhost"), 8080))
         );
         for host in ["", "*"] {
             assert_eq!(
-                tcp_remote_forward_endpoint(&RemoteForwardListen::Host {
+                tcp_remote_forward_endpoint(&ForwardListen::Host {
                     host: host.to_string(),
                     port: 8080,
                 }),
@@ -897,7 +895,7 @@ mod tests {
             );
         }
         assert_eq!(
-            tcp_remote_forward_endpoint(&RemoteForwardListen::Host {
+            tcp_remote_forward_endpoint(&ForwardListen::Host {
                 host: "127.0.0.1".to_string(),
                 port: 8080,
             }),

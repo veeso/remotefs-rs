@@ -17,7 +17,7 @@ use remotefs::fs::{
     WriteStream,
 };
 use remotefs::{File, RemoteError, RemoteErrorType, RemoteResult};
-use ssh2_config::{RemoteForwardDestination, RemoteForwardListen};
+use ssh2_config::{ForwardDestination, ForwardListen};
 
 use super::{MAX_FORWARD_CONNECTIONS, SshSession, interface, socket};
 use crate::SshOpts;
@@ -251,7 +251,7 @@ fn connect_libssh_session(opts: &SshOpts, ssh_config: &Config) -> RemoteResult<l
             err,
         ));
     }
-    socket::set_keepalive(&session, ssh_config.params.tcp_keep_alive.unwrap_or(true))
+    socket::set_keepalive(&session, ssh_config.tcp_keep_alive())
         .map_err(|err| RemoteError::with_source(RemoteErrorType::ConnectionError, err))?;
     authenticate(&mut session, opts)?;
     Ok(session)
@@ -260,7 +260,7 @@ fn connect_libssh_session(opts: &SshOpts, ssh_config: &Config) -> RemoteResult<l
 #[derive(Clone)]
 struct LibSshForwardRoute {
     port: u16,
-    destination: Option<RemoteForwardDestination>,
+    destination: Option<ForwardDestination>,
     connect_timeout: Duration,
 }
 
@@ -295,12 +295,12 @@ fn setup_libssh_remote_forwards(
         return Ok((None, Vec::new()));
     }
     #[cfg(not(unix))]
-    if config.params.remote_forward.iter().any(|forward| {
-        matches!(
-            forward.destination,
-            Some(RemoteForwardDestination::UnixSocket(_))
-        )
-    }) {
+    if config
+        .params
+        .remote_forward
+        .iter()
+        .any(|forward| matches!(forward.destination, Some(ForwardDestination::UnixSocket(_))))
+    {
         return Err(RemoteError::with_message(
             RemoteErrorType::UnsupportedFeature,
             "Unix socket RemoteForward destinations are unavailable on this platform",
@@ -310,7 +310,7 @@ fn setup_libssh_remote_forwards(
         .params
         .remote_forward
         .iter()
-        .find(|forward| matches!(forward.listen, RemoteForwardListen::UnixSocket(_)))
+        .find(|forward| matches!(forward.listen, ForwardListen::UnixSocket(_)))
     {
         return Err(RemoteError::with_message(
             RemoteErrorType::UnsupportedFeature,
@@ -594,7 +594,7 @@ impl SshSession for LibSshSession {
         let ssh_config = Config::try_from(opts)?;
         let session = connect_libssh_session(opts, &ssh_config)?;
 
-        let forward_agent = ssh_config.params.forward_agent.unwrap_or(false);
+        let forward_agent = ssh_config.forward_agent();
         session.enable_accept_agent_forward(forward_agent);
         let (remote_forward_worker, remote_forward_ports) =
             setup_libssh_remote_forwards(opts, &ssh_config)?;
@@ -1153,9 +1153,7 @@ fn authenticate(session: &mut libssh_rs::Session, opts: &SshOpts) -> RemoteResul
         .map_err(|e| RemoteError::with_source(RemoteErrorType::AuthenticationFailed, e))?;
     debug!("Available authentication methods: {auth_methods:?}");
 
-    if ssh_config.params.pubkey_authentication.unwrap_or(true)
-        && auth_methods.contains(AuthMethods::PUBLIC_KEY)
-    {
+    if ssh_config.pubkey_authentication() && auth_methods.contains(AuthMethods::PUBLIC_KEY) {
         debug!("Trying public key authentication");
         // try with known key to config
         match session.userauth_public_key_auto(None, None) {

@@ -14,7 +14,7 @@ use remotefs::fs::{
 use remotefs::{File, RemoteError, RemoteErrorType, RemoteResult};
 use socket2::{Domain, Protocol, Socket, Type};
 use ssh2::{FileStat, OpenType, RenameFlags};
-use ssh2_config::{RemoteForwardDestination, RemoteForwardListen};
+use ssh2_config::{ForwardDestination, ForwardListen};
 
 use super::{MAX_FORWARD_CONNECTIONS, SshSession, interface, socket};
 use crate::ssh::backend::Sftp;
@@ -291,7 +291,7 @@ fn libssh2_server_keepalive(
 
 struct LibSsh2ForwardListener {
     listener: ssh2::Listener,
-    destination: Option<RemoteForwardDestination>,
+    destination: Option<ForwardDestination>,
     connect_timeout: Duration,
 }
 
@@ -325,12 +325,12 @@ fn setup_libssh2_remote_forwards(
         return Ok((None, Vec::new()));
     }
     #[cfg(not(unix))]
-    if config.params.remote_forward.iter().any(|forward| {
-        matches!(
-            forward.destination,
-            Some(RemoteForwardDestination::UnixSocket(_))
-        )
-    }) {
+    if config
+        .params
+        .remote_forward
+        .iter()
+        .any(|forward| matches!(forward.destination, Some(ForwardDestination::UnixSocket(_))))
+    {
         return Err(RemoteError::with_message(
             RemoteErrorType::UnsupportedFeature,
             "Unix socket RemoteForward destinations are unavailable on this platform",
@@ -340,7 +340,7 @@ fn setup_libssh2_remote_forwards(
         .params
         .remote_forward
         .iter()
-        .find(|forward| matches!(forward.listen, RemoteForwardListen::UnixSocket(_)))
+        .find(|forward| matches!(forward.listen, ForwardListen::UnixSocket(_)))
     {
         return Err(RemoteError::with_message(
             RemoteErrorType::UnsupportedFeature,
@@ -507,7 +507,7 @@ fn connect_libssh2_direct(opts: &SshOpts, config: &Config) -> RemoteResult<LibSs
         );
         RemoteError::with_message(RemoteErrorType::ConnectionError, message)
     })?;
-    socket::set_keepalive(&stream, config.params.tcp_keep_alive.unwrap_or(true))
+    socket::set_keepalive(&stream, config.tcp_keep_alive())
         .map_err(|err| RemoteError::with_source(RemoteErrorType::ConnectionError, err))?;
     connect_libssh2_stream(opts, config, stream)
 }
@@ -580,7 +580,7 @@ fn authenticate_libssh2_session(
     opts: &SshOpts,
     config: &Config,
 ) -> RemoteResult<()> {
-    let pubkey_authentication = config.params.pubkey_authentication.unwrap_or(true);
+    let pubkey_authentication = config.pubkey_authentication();
     if pubkey_authentication && let Some(agent_identity) = &opts.ssh_agent_identity {
         match session_auth_with_agent(
             session,
@@ -602,14 +602,14 @@ fn authenticate_libssh2_session(
         }) {
             methods.push(Authentication::RsaKey {
                 private_key,
-                certificate: config.params.certificate_file.clone(),
+                certificate: config.certificate_file(),
             });
         }
         if let Some(identity_files) = config.params.identity_file.as_deref() {
             methods.extend(identity_files.iter().cloned().map(|private_key| {
                 Authentication::RsaKey {
                     private_key,
-                    certificate: config.params.certificate_file.clone(),
+                    certificate: config.certificate_file(),
                 }
             }));
         }
