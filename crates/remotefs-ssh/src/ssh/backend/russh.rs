@@ -21,7 +21,7 @@ use russh::client::{ChannelOpenHandle, DisconnectReason, Handle, Handler, Msg, S
 use russh::keys::{Algorithm, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelId, ChannelOpenFailure, Disconnect, Sig, client};
 use russh_sftp::client::SftpSession;
-use ssh2_config::{RemoteForwardDestination, RemoteForwardListen};
+use ssh2_config::{ForwardDestination, ForwardListen};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{Instant, Sleep};
@@ -141,7 +141,7 @@ enum RemoteForwardKey {
 #[derive(Clone)]
 struct RemoteForwardRoute {
     key: RemoteForwardKey,
-    destination: Option<RemoteForwardDestination>,
+    destination: Option<ForwardDestination>,
     connect_timeout: std::time::Duration,
 }
 
@@ -607,7 +607,7 @@ async fn forward_remote_channel(
     permit: ForwardChannelPermit,
 ) {
     match route.destination {
-        Some(RemoteForwardDestination::Host { host, port }) => {
+        Some(ForwardDestination::Host { host, port }) => {
             reply.accept().await;
             tokio::spawn(async move {
                 let _permit = permit;
@@ -623,7 +623,7 @@ async fn forward_remote_channel(
                 }
             });
         }
-        Some(RemoteForwardDestination::UnixSocket(path)) => {
+        Some(ForwardDestination::UnixSocket(path)) => {
             forward_remote_unix_channel(channel, reply, path, route.connect_timeout, permit).await;
         }
         None => {
@@ -1195,7 +1195,7 @@ where
                     .copied()
                     .unwrap_or(SftpSymlinkOrder::TargetFirst),
             ),
-            forward_agent: ssh_config.params.forward_agent.unwrap_or(false),
+            forward_agent: ssh_config.forward_agent(),
             remote_forward_ports,
             remote_forward_state,
             remote_forwards,
@@ -1346,7 +1346,7 @@ where
         let handler = CaSignaturePolicyHandler::new(
             T::default(),
             ca_signature_algorithms.clone(),
-            ssh_config.params.forward_agent.unwrap_or(false),
+            ssh_config.forward_agent(),
             remote_forwards.clone(),
         );
         let order = Arc::clone(&handler.symlink_order);
@@ -1358,7 +1358,7 @@ where
                 bind_address: ssh_config.params.bind_address.as_deref(),
                 bind_interface: ssh_config.params.bind_interface.as_deref(),
             },
-            ssh_config.params.tcp_keep_alive,
+            Some(ssh_config.tcp_keep_alive()),
             ssh_config.connection_timeout,
         )
         .await
@@ -1389,7 +1389,7 @@ where
         let handler = CaSignaturePolicyHandler::new(
             T::default(),
             ca_signature_algorithms.clone(),
-            target.params.forward_agent.unwrap_or(false),
+            target.forward_agent(),
             remote_forwards.clone(),
         );
         let order = Arc::clone(&handler.symlink_order);
@@ -1444,12 +1444,12 @@ where
     T: Handler,
 {
     #[cfg(not(unix))]
-    if config.params.remote_forward.iter().any(|forward| {
-        matches!(
-            forward.destination,
-            Some(RemoteForwardDestination::UnixSocket(_))
-        )
-    }) {
+    if config
+        .params
+        .remote_forward
+        .iter()
+        .any(|forward| matches!(forward.destination, Some(ForwardDestination::UnixSocket(_))))
+    {
         return Err(RemoteError::with_message(
             RemoteErrorType::UnsupportedFeature,
             "Unix socket RemoteForward destinations are unavailable on this platform",
@@ -1465,11 +1465,11 @@ where
     state.active.store(true, Ordering::Release);
     for forward in &config.params.remote_forward {
         let pending_key = match &forward.listen {
-            RemoteForwardListen::Port(port) => RemoteForwardKey::Tcp {
+            ForwardListen::Port(port) => RemoteForwardKey::Tcp {
                 address: "localhost".to_string(),
                 port: (*port != 0).then_some(u32::from(*port)),
             },
-            RemoteForwardListen::Host { host, port } => RemoteForwardKey::Tcp {
+            ForwardListen::Host { host, port } => RemoteForwardKey::Tcp {
                 address: if host.is_empty() || host == "*" {
                     String::new()
                 } else {
@@ -1477,7 +1477,7 @@ where
                 },
                 port: (*port != 0).then_some(u32::from(*port)),
             },
-            RemoteForwardListen::UnixSocket(path) => {
+            ForwardListen::UnixSocket(path) => {
                 if path.to_str().is_none() {
                     state.active.store(false, Ordering::Release);
                     state

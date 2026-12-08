@@ -1692,6 +1692,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dns-lookup"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263c0ccfc6b3b6a93e959edad4f985779e76c0b36dbb2e13e3d27c690974adf1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "socket2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "docker_credential"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5869,16 +5881,19 @@ dependencies = [
 
 [[package]]
 name = "ssh2-config"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b616e4c5ba4d6cadcb85e0c66b5954586ad5577dabff9bba8de31c41c78b749f"
+checksum = "8f42a5c44e2272cd56501308c587043b6c74cf35e67f60e1f631f8fd8f501c95"
 dependencies = [
  "bitflags 2.13.2",
  "dirs",
+ "dns-lookup",
  "glob",
+ "libc",
  "log",
  "thiserror 2.0.21",
  "wildmatch",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
